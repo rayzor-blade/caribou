@@ -1,1 +1,1 @@
-{"author":{"id":"3f8bad4585cb0f07c6570d9e31f06264af3b0abf48efbc5a44f56df5e7a9cd45"},"ops":[{"type":5,"timestamp":1790457857,"nonce":"Cz+W+UK1NhF49QKLTg0Sey06gUU=","added":["debt","area:sched"],"removed":null}]}
+{"author":{"id":"3f8bad4585cb0f07c6570d9e31f06264af3b0abf48efbc5a44f56df5e7a9cd45"},"ops":[{"type":3,"timestamp":1798373548,"nonce":"p6YmnGq5WUDj/bAuBfO5VcH1zH0=","message":"The plan to move every runtime to one krio is 0ef3cbf5671e5f9f645e40898ea52a86875f709310cebdc2cf2cf79eacf24960. The target is now krio ecf740f8, which Zyntax main already pins.","files":null}]}
