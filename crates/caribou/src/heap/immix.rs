@@ -6696,19 +6696,11 @@ mod tests {
         let _ = dead;
         let mut lines = Vec::new();
         census_write(&gc, &mut |line| lines.push(line));
-        assert!(lines.contains(&"live raw 1 32".to_string()), "{lines:?}");
-        assert!(
-            lines.contains(&"live noptr 1 1024".to_string()),
-            "{lines:?}"
-        );
-        assert!(
-            lines.contains(&"live-size raw <=32 1 32".to_string()),
-            "{lines:?}"
-        );
-        assert!(
-            lines.contains(&"live-size noptr <=1K 1 1024".to_string()),
-            "{lines:?}"
-        );
+        let has = |want: &str| lines.iter().any(|line| line == want);
+        assert!(has("live raw 1 32"), "{lines:?}");
+        assert!(has("live noptr 1 1024"), "{lines:?}");
+        assert!(has("live-size raw <=32 1 32"), "{lines:?}");
+        assert!(has("live-size noptr <=1K 1 1024"), "{lines:?}");
     }
 
     #[test]

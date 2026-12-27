@@ -204,7 +204,7 @@ impl Data {
     }
     /// The event's area, or 0 for none.
     pub extern "C" fn area_or_zero(event: Option<Enum<Event>>) -> i32 {
-        event.map_or(0, |event| Self::area(event))
+        event.map_or(0, Self::area)
     }
     pub extern "C" fn nested(event: Enum<Event>) -> Enum<Nested> {
         Nested::Event(event.get()).into()
