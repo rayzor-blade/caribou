@@ -74,7 +74,9 @@ caribou_window::attach(events, caribou_window::Drive::Turns(&mut turn))?;
   a turn.
 
 A host in C reaches the same hook through `xwindow_attach_pump` and
-`xwindow_run_turns`. On Android, the `android-main` feature defines
+`xwindow_run_turns`. One that runs the program as a fiber registers
+`xwindow_set_turn_yield`, which suspends `wait` and `poll` until the next
+turn. On Android, the `android-main` feature defines
 `android_main`, which keeps the app for the backend and calls the host's
 `xwindow_main`. xwindow's CONTRIBUTING.md, under "The host's hook",
 describes the contract.
