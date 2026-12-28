@@ -554,13 +554,8 @@ struct MutatorRecord {
     polls_at_stop: u64,
     /// Where this thread last entered a place it could wait. See `mark_site`.
     site: usize,
-    /// Since when this thread has been idle: blocking, with only short turns
-    /// between waits. What the idle collector waits on; see `world_idle`.
-    idle_since: Option<Instant>,
-    /// How long it ran between waits since `idle_since`.
-    ran: Duration,
-    /// When it last left a blocking wait, while it is running.
-    woke_at: Option<Instant>,
+    /// What the idle collector waits on; see `world_idle`.
+    idleness: Idleness,
     /// Address of this thread's kept stack, in its `Tlab`.
     #[cfg(target_family = "wasm")]
     kept: usize,
@@ -716,9 +711,7 @@ fn register_current_mutator(stack_top: usize, role: &'static str) {
             polls: TLAB.with(|t| &t.polls as *const AtomicU64 as usize),
             polls_at_stop: 0,
             site: TLAB.with(|t| &t.site as *const AtomicU64 as usize),
-            idle_since: None,
-            ran: Duration::ZERO,
-            woke_at: None,
+            idleness: Idleness::default(),
             #[cfg(target_family = "wasm")]
             kept: TLAB.with(|t| t.kept.get() as usize),
         });
@@ -936,18 +929,7 @@ pub fn gc_set_blocking(blocking: bool) -> bool {
     if blocking {
         let record = &mut world.mutators[index];
         if record.blocking_depth == 0 {
-            // A UI loop waits in short slices with a brief turn between
-            // them, so idleness spans waits: it ends only when the turns
-            // add up to more than `IDLE_DUTY` of the time since it began.
-            let now = Instant::now();
-            if let Some(woke) = record.woke_at.take() {
-                record.ran += now - woke;
-            }
-            let since = *record.idle_since.get_or_insert(now);
-            if record.ran.as_secs_f64() > (now - since).as_secs_f64() * IDLE_DUTY {
-                record.idle_since = Some(now);
-                record.ran = Duration::ZERO;
-            }
+            record.idleness.enter_wait(Instant::now());
         }
         record.blocking_depth = record.blocking_depth.saturating_add(1);
         record.stopped_sp = sp;
@@ -968,7 +950,7 @@ pub fn gc_set_blocking(blocking: bool) -> bool {
     if world.mutators[index].blocking_depth != 0 {
         return true;
     }
-    world.mutators[index].woke_at = Some(Instant::now());
+    world.mutators[index].idleness.woke_at = Some(Instant::now());
 
     // A thread leaving its native blocking section while collection is in
     // progress joins the parked mutators before it may execute HL again.
@@ -5721,8 +5703,16 @@ const IDLE_DELAY: Duration = Duration::from_millis(300);
 /// still be idle: an idle UI waking every 100ms for a millisecond is 1%, a
 /// 120Hz animation with millisecond frames 12%.
 const IDLE_DUTY: f64 = 0.05;
+/// A mutator that enters more waits per second than this is a frame loop, not
+/// an idle program, however little it runs between them.
+const IDLE_MAX_WAITS_PER_SEC: f64 = 30.0;
 /// How often the idle collector looks.
 const IDLE_TICK: Duration = Duration::from_millis(250);
+/// An idle collection that frees less than this share of the live heap earns
+/// the next one a longer wait, doubling from `IDLE_BACKOFF` up to the
+/// heartbeat.
+const IDLE_YIELD_DIVISOR: u64 = 8;
+const IDLE_BACKOFF: Duration = Duration::from_secs(2);
 /// Garbage worth an idle collection. Fixed rather than the trigger's floor,
 /// which `ASH_GC_TRIGGER_MB` raises to make the busy program collect less.
 const IDLE_MIN_BYTES: usize = 8 * 1024 * 1024;
@@ -5733,6 +5723,90 @@ const IDLE_MIN_BYTES: usize = 8 * 1024 * 1024;
     allow(dead_code)
 )]
 const IDLE_MALLOC_RELEASE_BYTES: usize = 4 * 1024 * 1024;
+
+/// How idle one mutator has been. A UI loop waits in short slices with a brief
+/// turn between them, so idleness spans waits.
+#[derive(Default)]
+struct Idleness {
+    /// Since when it has been blocking, with only short turns between waits.
+    since: Option<Instant>,
+    /// How long it ran between waits since `since`.
+    ran: Duration,
+    /// How many waits it has entered since `since`.
+    waits: u32,
+    /// When it last left a blocking wait, while it is running.
+    woke_at: Option<Instant>,
+}
+
+impl Idleness {
+    /// Count a wait entered at `now`. Idleness starts over when the turns add
+    /// up to more than `IDLE_DUTY` of it, or when the waits come at a frame
+    /// loop's rate, so that a loop that stops is idle soon after, however long
+    /// it ran.
+    fn enter_wait(&mut self, now: Instant) {
+        if let Some(woke) = self.woke_at.take() {
+            self.ran += now - woke;
+        }
+        let span = now - *self.since.get_or_insert(now);
+        if self.ran.as_secs_f64() > span.as_secs_f64() * IDLE_DUTY
+            || (span >= IDLE_DELAY && self.wait_rate(span) > IDLE_MAX_WAITS_PER_SEC)
+        {
+            self.since = Some(now);
+            self.ran = Duration::ZERO;
+            self.waits = 0;
+        }
+        self.waits = self.waits.saturating_add(1);
+    }
+
+    fn wait_rate(&self, span: Duration) -> f64 {
+        self.waits as f64 / span.as_secs_f64().max(1e-9)
+    }
+
+    /// Why the mutator is not idle at `now`, or `None` when it is. `blocked`
+    /// says whether it is in a wait; if not, its current turn counts too.
+    fn holdout(&self, blocked: bool, now: Instant) -> Option<String> {
+        let Some(since) = self.since else {
+            return Some("never blocked".into());
+        };
+        let mut ran = self.ran;
+        if !blocked {
+            match self.woke_at {
+                Some(woke) => ran += now - woke,
+                None => return Some("running".into()),
+            }
+        }
+        let span = now - since;
+        let busy = ran.as_secs_f64() / span.as_secs_f64().max(1e-9);
+        let rate = self.wait_rate(span);
+        (span < IDLE_DELAY || busy > IDLE_DUTY || rate > IDLE_MAX_WAITS_PER_SEC).then(|| {
+            format!(
+                "idle {:.0}ms, busy {:.0}%, {rate:.0} waits/s",
+                span.as_secs_f64() * 1e3,
+                busy * 100.0
+            )
+        })
+    }
+}
+
+/// How long idle collections hold off after ones that freed little.
+#[derive(Default)]
+struct IdleBackoff {
+    /// Consecutive idle collections that freed little.
+    unproductive: u32,
+}
+
+impl IdleBackoff {
+    /// The wait before the next idle collection, after one that freed `freed`
+    /// blocks and left `live`; at most `limit`.
+    fn after(&mut self, freed: u64, live: u64, limit: Duration) -> Duration {
+        if freed * IDLE_YIELD_DIVISOR >= live {
+            self.unproductive = 0;
+            return Duration::ZERO;
+        }
+        self.unproductive = (self.unproductive + 1).min(16);
+        (IDLE_BACKOFF * (1 << (self.unproductive - 1))).min(limit)
+    }
+}
 
 /// `ASH_GC_IDLE=0` turns idle collection off; safe either way.
 fn idle_collection_enabled() -> bool {
@@ -5777,26 +5851,8 @@ fn idle_holdouts() -> Option<Vec<String>> {
             .mutators
             .iter()
             .filter_map(|m| {
-                let who = format!("{} {:#x}", m.role, m.thread);
-                let Some(since) = m.idle_since else {
-                    return Some(format!("{who}: never blocked"));
-                };
-                let mut ran = m.ran;
-                if m.blocking_depth == 0 {
-                    match m.woke_at {
-                        Some(woke) => ran += now - woke,
-                        None => return Some(format!("{who}: running")),
-                    }
-                }
-                let span = now - since;
-                let busy = ran.as_secs_f64() / span.as_secs_f64().max(1e-9);
-                (span < IDLE_DELAY || busy > IDLE_DUTY).then(|| {
-                    format!(
-                        "{who}: idle {:.0}ms, busy {:.0}%",
-                        span.as_secs_f64() * 1e3,
-                        busy * 100.0
-                    )
-                })
+                let why = m.idleness.holdout(m.blocking_depth > 0, now)?;
+                Some(format!("{} {:#x}: {why}", m.role, m.thread))
             })
             .collect(),
     )
@@ -5804,6 +5860,8 @@ fn idle_holdouts() -> Option<Vec<String>> {
 
 fn idle_collector() {
     let mut reported = Instant::now();
+    let mut backoff = IdleBackoff::default();
+    let mut not_before = Instant::now();
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     let mut malloc_peak = 0usize;
     loop {
@@ -5855,11 +5913,23 @@ fn idle_collector() {
             || resident_free >= IDLE_MIN_BYTES
             || ((pressure > 0 || resident_free > 0)
                 && gc.heap.last_collect.elapsed() >= heartbeat_interval());
-        if !worth || !GC_ENABLED.load(Ordering::Relaxed) || !world_idle() {
+        if !worth
+            || !GC_ENABLED.load(Ordering::Relaxed)
+            || Instant::now() < not_before
+            || !world_idle()
+        {
             continue;
         }
         set_collect_origin(8); // "idle" — see ORIGIN_NAMES
+        let ran = GC_STATS.collections.load(Ordering::Relaxed);
+        let before = GC_STATS.blocks_reclaimed.load(Ordering::Relaxed);
         gc.collect_garbage();
+        if GC_STATS.collections.load(Ordering::Relaxed) == ran {
+            continue;
+        }
+        let freed = GC_STATS.blocks_reclaimed.load(Ordering::Relaxed) - before;
+        let live = GC_STATS.live_blocks.load(Ordering::Relaxed);
+        not_before = Instant::now() + backoff.after(freed, live, heartbeat_interval());
     }
 }
 
@@ -6659,6 +6729,69 @@ mod tests {
         set_collect_origin(8);
         gc.sweep(&[]);
         assert_eq!(gc.heap.pending_handback.len(), RESIDENT_FREE_BLOCKS);
+    }
+
+    /// Enter a wait every `period` for `span`, each after a turn of `turn`, and
+    /// return the time the last wait began.
+    fn wait_loop(
+        idleness: &mut Idleness,
+        start: Instant,
+        span: Duration,
+        period: Duration,
+        turn: Duration,
+    ) -> Instant {
+        let mut now = start;
+        idleness.enter_wait(now);
+        while now + period <= start + span {
+            now += period;
+            idleness.woke_at = Some(now - turn);
+            idleness.enter_wait(now);
+        }
+        now
+    }
+
+    #[test]
+    fn a_frame_loop_is_not_idle_however_little_it_runs() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        // 0.1 ms of work in a 60 Hz frame is far under `IDLE_DUTY`.
+        let mut frames = Idleness::default();
+        let end = wait_loop(
+            &mut frames,
+            start,
+            ms(60_000),
+            ms(16),
+            Duration::from_micros(100),
+        );
+        for after in [0, 5, 15] {
+            assert!(frames.holdout(true, end + ms(after)).is_some());
+        }
+        // Once the loop stops it is idle within a second, not a minute.
+        assert_eq!(frames.holdout(true, end + ms(1_000)), None);
+
+        // A UI that wakes every 100 ms for a millisecond is idle.
+        let mut ui = Idleness::default();
+        let end = wait_loop(&mut ui, start, ms(5_000), ms(100), ms(1));
+        assert_eq!(ui.holdout(true, end + ms(50)), None);
+        // The turn it is in counts once it runs long.
+        ui.woke_at = Some(end + ms(100));
+        assert_eq!(ui.holdout(false, end + ms(101)), None);
+        assert!(ui.holdout(false, end + ms(1_100)).is_some());
+    }
+
+    #[test]
+    fn idle_collections_that_free_little_back_off_to_the_heartbeat() {
+        let mut backoff = IdleBackoff::default();
+        let limit = Duration::from_secs(30);
+        let mut waits = |freed| backoff.after(freed, 800, limit).as_secs();
+        assert_eq!([(); 6].map(|_| waits(99)), [2, 4, 8, 16, 30, 30]);
+        // An eighth of the live heap is worth it, and starts the wait over.
+        assert_eq!(waits(100), 0);
+        assert_eq!(waits(0), 2);
+        for _ in 0..40 {
+            waits(0);
+        }
+        assert_eq!(waits(0), 30);
     }
 
     #[test]
