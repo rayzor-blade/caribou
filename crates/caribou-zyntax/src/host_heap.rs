@@ -87,11 +87,27 @@ unsafe extern "C" fn thread_leave(_cx: *mut c_void) {
     heap::unregister_thread();
 }
 
+/// The heap records the stack pointer of its own frame, below `stack_low`,
+/// so what the contract keeps from there up is scanned.
+unsafe extern "C" fn thread_block(_cx: *mut c_void, _stack_low: *const u8) {
+    heap::gc_set_blocking(true);
+}
+
+unsafe extern "C" fn thread_unblock(_cx: *mut c_void) {
+    heap::gc_set_blocking(false);
+}
+
+unsafe extern "C" fn thread_safepoint(_cx: *mut c_void) {
+    heap::gc_safepoint();
+}
+
 /// Make the core heap Zyntax's, once per process, before the first
 /// runtime is made.
 pub fn install() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
+        // A thread can enter and leave before the program allocates.
+        heap::init();
         let table = HostHeap {
             version: HOST_HEAP_VERSION,
             size: std::mem::size_of::<HostHeap>() as u32,
@@ -106,6 +122,9 @@ pub fn install() {
             thread_enter,
             thread_leave,
             type_header: Some(crate::object::type_header),
+            thread_block: Some(thread_block),
+            thread_unblock: Some(thread_unblock),
+            thread_safepoint: Some(thread_safepoint),
         };
         // SAFETY: every slot is callable from any thread for the rest of
         // the process, and there is no context to outlive.
@@ -113,4 +132,61 @@ pub fn install() {
             eprintln!("caribou: zyntax keeps its own heap: {e}");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Hold an object across a wait and say what is live after it. Its frame is
+    /// below the one that entered, so the scan covers it.
+    #[inline(never)]
+    fn hold_across_a_wait(blocked: &mpsc::Sender<usize>, woken: &mpsc::Receiver<()>) -> [bool; 2] {
+        let cx = std::ptr::null_mut();
+        let mut held = [0usize; 2];
+        held[0] = unsafe { alloc(cx, 64, HeapKind::Collected) } as usize;
+        let held = std::hint::black_box(&mut held);
+        unsafe { thread_block(cx, held.as_ptr().cast()) };
+        blocked.send(held.as_mut_ptr() as usize).unwrap();
+        woken.recv().unwrap();
+        unsafe { thread_unblock(cx) };
+        let live = std::hint::black_box(held).map(|at| heap::is_allocation_start(at as *const _));
+        unsafe { thread_safepoint(cx) };
+        live
+    }
+
+    /// A thread in a wait does not hold a collection up, and what it holds
+    /// from `stack_low` up survives each one, a pointer stored meanwhile by
+    /// another thread among it.
+    #[test]
+    fn a_waiting_thread_is_scanned_and_not_waited_for() {
+        heap::init();
+        let (blocked, is_blocked) = mpsc::channel();
+        let (wake, woken) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let top = 0usize;
+            unsafe { thread_enter(std::ptr::null_mut(), (&raw const top).cast()) };
+            let live = hold_across_a_wait(&blocked, &woken);
+            unsafe { thread_leave(std::ptr::null_mut()) };
+            std::hint::black_box(&top);
+            live
+        });
+        let held = is_blocked.recv().unwrap() as *mut usize;
+        for turn in 0..3 {
+            if turn == 1 {
+                let stored = unsafe { alloc(std::ptr::null_mut(), 64, HeapKind::Collected) };
+                unsafe { held.add(1).write_volatile(stored as usize) };
+            }
+            let began = Instant::now();
+            heap::major();
+            assert!(
+                began.elapsed() < Duration::from_secs(1),
+                "waited for the thread"
+            );
+        }
+        wake.send(()).unwrap();
+        assert_eq!(waiter.join().unwrap(), [true, true]);
+    }
 }

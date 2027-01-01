@@ -119,6 +119,7 @@ pub use immix::{
     thread_registered,
     thread_token,
     track_external,
+    trim,
     unlock,
     unregister_root_range,
     unregister_thread,

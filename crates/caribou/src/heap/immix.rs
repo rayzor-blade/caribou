@@ -158,10 +158,13 @@ pub fn handle_release_deferred(h: Handle) {
 /// reads one word and no thread-local.
 static DEFERRED_ANY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Whether this thread has handles queued.
+/// Whether this thread has handles queued. The lock can be released while the
+/// thread's locals are being dropped; a queue already dropped holds nothing.
 fn deferred_releases_pending() -> bool {
     DEFERRED_ANY.load(Ordering::Relaxed) != 0
-        && DEFERRED_RELEASES.with(|queue| !queue.borrow().is_empty())
+        && DEFERRED_RELEASES
+            .try_with(|queue| !queue.borrow().is_empty())
+            .unwrap_or(false)
 }
 
 /// Release the handles a collection queued. The GC lock must NOT be held.
@@ -724,10 +727,10 @@ fn register_current_mutator(stack_top: usize, role: &'static str) {
 /// scanning fault, especially with custom thread stack sizes.
 #[cfg(any(not(target_family = "wasm"), target_feature = "atomics"))]
 pub fn gc_register_current_os_thread() {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let stack_top = unsafe { libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize };
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let stack_top = unsafe {
         let mut attr: libc::pthread_attr_t = mem::zeroed();
         let mut top = 0usize;
@@ -763,7 +766,9 @@ pub fn gc_register_current_os_thread() {
 
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "linux",
+        target_os = "android",
         windows,
         target_family = "wasm"
     )))]
@@ -5111,94 +5116,18 @@ impl ImmixAllocator {
             }
         }
 
-        // Return fully free pages to the OS: MADV_FREE_REUSABLE on macOS,
-        // MADV_DONTNEED elsewhere, one madvise per contiguous run. Safe because a
-        // reacquired block is REUSEd and zeroed before live data is written. Only
-        // when the process is quiet, idle or a heartbeat since the last
+        // Only when the process is quiet, idle or a heartbeat since the last
         // collection: a churn workload would otherwise pay a REUSABLE+REUSE pair
-        // per block per cycle.
+        // per block per cycle. A quiet sweep may free nothing, the burst's
+        // earlier sweeps having done so; it drains every block they left
+        // resident. An idle collection has no pause to protect and returns them
+        // all; a heartbeat one stops at a chunk so the world is not held for the
+        // whole madvise.
         let idle = COLLECT_ORIGIN.load(Ordering::Relaxed) == 8;
-        let quiet = idle || self.heap.last_collect.elapsed() >= heartbeat_interval();
-        if quiet && handback_enabled() {
-            // A quiet sweep may free nothing, the burst's earlier sweeps having
-            // done so; it drains every block they left resident.
-            let mut hand_back: Vec<usize> = self.heap.pending_handback.iter().copied().collect();
-            hand_back.sort_unstable();
-            hand_back.truncate(hand_back.len().saturating_sub(RESIDENT_FREE_BLOCKS));
-            // An idle collection has no pause to protect and returns them all; a
-            // heartbeat one stops at a chunk so the world is not held for the
-            // whole madvise.
-            if !idle {
-                hand_back.truncate(HANDBACK_CHUNK_BLOCKS);
-            }
-            if !hand_back.is_empty() {
-                let base = self.heap.memory.as_mut_ptr();
-                let mut run_start = hand_back[0];
-                let mut run_len = BLOCK_SIZE;
-                // Returns whether the range was actually handed back. On macOS
-                // REUSABLE/REUSE is a ledger, so a block must be recorded as reusable only
-                // when the advice succeeded, or the matching REUSE credits memory that was
-                // never debited.
-                let advise = |start: usize, len: usize| -> bool {
-                    // A target with no such syscall hands the range back in
-                    // ash's own bookkeeping and nowhere else, so nothing
-                    // below reads any of these.
-                    #[cfg(not(any(unix, windows)))]
-                    let _ = (base, start, len);
-                    #[cfg(unix)]
-                    unsafe {
-                        #[cfg(target_os = "macos")]
-                        let advice = libc::MADV_FREE_REUSABLE;
-                        #[cfg(not(target_os = "macos"))]
-                        let advice = libc::MADV_DONTNEED;
-                        return libc::madvise(base.add(start) as *mut c_void, len, advice) == 0;
-                    }
-                    // Windows: the pages leave the working set but stay committed; the
-                    // contents go undefined, which is sound since a reacquired block is zeroed.
-                    #[cfg(windows)]
-                    unsafe {
-                        DiscardVirtualMemory(base.add(start) as *mut c_void, len);
-                        return true;
-                    }
-                    #[allow(unreachable_code)]
-                    true
-                };
-                let mut runs: Vec<(usize, usize)> = Vec::new();
-                for &addr in &hand_back[1..] {
-                    if addr == run_start + run_len {
-                        run_len += BLOCK_SIZE;
-                    } else {
-                        runs.push((run_start, run_len));
-                        run_start = addr;
-                        run_len = BLOCK_SIZE;
-                    }
-                }
-                runs.push((run_start, run_len));
-                // Only a range the kernel accepted is recorded, so the REUSE
-                // that pairs with it is only ever issued against a range that
-                // was really handed back.
-                for (start, len) in runs {
-                    if !advise(start, len) {
-                        continue;
-                    }
-                    let mut addr = start;
-                    while addr < start + len {
-                        self.heap.reusable_blocks.insert(addr);
-                        self.heap.pending_handback.remove(&addr);
-                        addr += BLOCK_SIZE;
-                    }
-                }
-                if trace_map() {
-                    let base = self.heap.memory.as_ptr() as usize;
-                    for &addr in &hand_back {
-                        eprintln!(
-                            "[gc-map] HANDBACK {:#x}..{:#x}",
-                            base + addr,
-                            base + addr + BLOCK_SIZE
-                        );
-                    }
-                }
-            }
+        if idle {
+            self.hand_back_free_blocks(usize::MAX);
+        } else if self.heap.last_collect.elapsed() >= heartbeat_interval() {
+            self.hand_back_free_blocks(HANDBACK_CHUNK_BLOCKS);
         }
 
         if occupancy_stats() && occ_blocks > 0 {
@@ -5219,6 +5148,89 @@ impl ImmixAllocator {
         }
 
         freed.len()
+    }
+
+    /// Return fully free pages to the OS, `most` blocks at the most, all but
+    /// the resident float: MADV_FREE_REUSABLE on macOS, MADV_DONTNEED
+    /// elsewhere, one madvise per contiguous run. Safe because a reacquired
+    /// block is REUSEd and zeroed before live data is written.
+    fn hand_back_free_blocks(&mut self, most: usize) {
+        if !handback_enabled() {
+            return;
+        }
+        let mut hand_back: Vec<usize> = self.heap.pending_handback.iter().copied().collect();
+        hand_back.sort_unstable();
+        hand_back.truncate(hand_back.len().saturating_sub(RESIDENT_FREE_BLOCKS));
+        hand_back.truncate(most);
+        if hand_back.is_empty() {
+            return;
+        }
+        let base = self.heap.memory.as_mut_ptr();
+        let mut run_start = hand_back[0];
+        let mut run_len = BLOCK_SIZE;
+        // Returns whether the range was actually handed back. On macOS
+        // REUSABLE/REUSE is a ledger, so a block must be recorded as reusable only
+        // when the advice succeeded, or the matching REUSE credits memory that was
+        // never debited.
+        let advise = |start: usize, len: usize| -> bool {
+            // A target with no such syscall hands the range back in
+            // ash's own bookkeeping and nowhere else, so nothing
+            // below reads any of these.
+            #[cfg(not(any(unix, windows)))]
+            let _ = (base, start, len);
+            #[cfg(unix)]
+            unsafe {
+                #[cfg(target_os = "macos")]
+                let advice = libc::MADV_FREE_REUSABLE;
+                #[cfg(not(target_os = "macos"))]
+                let advice = libc::MADV_DONTNEED;
+                return libc::madvise(base.add(start) as *mut c_void, len, advice) == 0;
+            }
+            // Windows: the pages leave the working set but stay committed; the
+            // contents go undefined, which is sound since a reacquired block is zeroed.
+            #[cfg(windows)]
+            unsafe {
+                DiscardVirtualMemory(base.add(start) as *mut c_void, len);
+                return true;
+            }
+            #[allow(unreachable_code)]
+            true
+        };
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for &addr in &hand_back[1..] {
+            if addr == run_start + run_len {
+                run_len += BLOCK_SIZE;
+            } else {
+                runs.push((run_start, run_len));
+                run_start = addr;
+                run_len = BLOCK_SIZE;
+            }
+        }
+        runs.push((run_start, run_len));
+        // Only a range the kernel accepted is recorded, so the REUSE
+        // that pairs with it is only ever issued against a range that
+        // was really handed back.
+        for (start, len) in runs {
+            if !advise(start, len) {
+                continue;
+            }
+            let mut addr = start;
+            while addr < start + len {
+                self.heap.reusable_blocks.insert(addr);
+                self.heap.pending_handback.remove(&addr);
+                addr += BLOCK_SIZE;
+            }
+        }
+        if trace_map() {
+            let base = self.heap.memory.as_ptr() as usize;
+            for &addr in &hand_back {
+                eprintln!(
+                    "[gc-map] HANDBACK {:#x}..{:#x}",
+                    base + addr,
+                    base + addr + BLOCK_SIZE
+                );
+            }
+        }
     }
 
     pub fn register_global(&mut self, ptr: *mut hl::vdynamic) {
@@ -5830,6 +5842,12 @@ fn start_idle_collector() {
             .name("caribou-gc-idle".into())
             .spawn(idle_collector);
     });
+}
+
+/// Hand the free memory the heap holds resident back to the OS: what a
+/// runtime asks once its program has gone idle after a collection.
+pub fn trim() {
+    gc_locked_init().hand_back_free_blocks(usize::MAX);
 }
 
 /// Every mutator has been idle for at least `IDLE_DELAY`, counting a turn
@@ -7845,6 +7863,66 @@ mod tests {
         assert!(handle_get(h).is_null(), "released with the lock");
         handle_release_deferred(Handle::NULL);
         assert!(!deferred_releases_pending());
+    }
+
+    /// A thread leaves the heap while its locals are being dropped, in
+    /// whichever order that is: one of the two sentinels drops after the
+    /// queue has.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_queue_dropped_with_its_thread_holds_no_release() {
+        struct Sentinel;
+        impl Drop for Sentinel {
+            fn drop(&mut self) {
+                assert!(!deferred_releases_pending());
+            }
+        }
+        thread_local! {
+            static BEFORE: Sentinel = const { Sentinel };
+            static AFTER: Sentinel = const { Sentinel };
+        }
+        // Another thread's release is queued, so this thread's is looked at.
+        DEFERRED_ANY.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(|| {
+            BEFORE.with(|_| ());
+            DEFERRED_RELEASES.with(|queue| assert!(queue.borrow().is_empty()));
+            AFTER.with(|_| ());
+        })
+        .join()
+        .unwrap();
+        DEFERRED_ANY.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// What a sweep freed goes back but for the resident float, and a block
+    /// that went back is handed out zeroed.
+    #[test]
+    fn a_trim_hands_back_the_blocks_past_the_resident_float() {
+        if !handback_enabled() || no_reclaim() || quarantine_freed() {
+            return;
+        }
+        // Held so that no other test sets the origin the sweep reads.
+        let _held = gc_locked_init();
+        set_collect_origin(6);
+        const BLOCKS: usize = RESIDENT_FREE_BLOCKS + 8;
+        let mut gc = ImmixAllocator::with_heap_size(BLOCK_SIZE * (BLOCKS + 8));
+        let used: Vec<_> = (0..BLOCKS)
+            .map(|_| gc.allocate(BLOCK_SIZE / 2 + LINE_SIZE).unwrap())
+            .collect();
+        for p in &used {
+            unsafe { p.as_ptr().write_bytes(0xff, BLOCK_SIZE / 2) };
+        }
+        gc.sweep(&[]);
+        let freed = gc.heap.pending_handback.len();
+        assert!(freed > RESIDENT_FREE_BLOCKS, "{freed} blocks freed");
+        gc.hand_back_free_blocks(usize::MAX);
+        assert_eq!(gc.heap.pending_handback.len(), RESIDENT_FREE_BLOCKS);
+        assert_eq!(gc.heap.reusable_blocks.len(), freed - RESIDENT_FREE_BLOCKS);
+        for _ in 0..BLOCKS {
+            let p = gc.allocate(BLOCK_SIZE / 2 + LINE_SIZE).unwrap();
+            let words =
+                unsafe { std::slice::from_raw_parts(p.as_ptr().cast::<usize>(), BLOCK_SIZE / 16) };
+            assert!(words.iter().all(|w| *w == 0));
+        }
     }
 
     #[test]

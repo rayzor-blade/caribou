@@ -129,6 +129,7 @@ A Zyntax runtime allocates from the core heap. Zyntax exposes its heap as a seam
 * **A program's allocations** come from the core heap. The core's collector reclaims what nothing reaches, and Zyntax's drop insertion still frees what it proves dead, as an explicit free of the block.
 * **What the runtime keeps in its own tables** (parked futures, state machines, handler state, closure environments) is held: rooted until the runtime frees it, and scanned.
 * **Roots:** the ranges and spans Zyntax registers (compiled globals, the interpreter's live registers, its tables, each fiber's stack) are the core collector's roots, and every thread Zyntax starts registers its stack.
+* **Waits:** a Zyntax thread that waits (a sleep, a join, a read) tells the core when the wait starts and ends. The core's collector does not wait for the thread meanwhile, and still scans its stack. A Zyntax worker with no work leaves the heap until it has some.
 * **Fibers:** a thread stopped on a stack the core does not know, one of Zyntax's own fibers, has its own stack scanned whole, since it is live from wherever the thread left it.
 
 Zyntax's own collector stays off. Lua's weak tables and `__gc` finalizers hook into that collector, so under Caribou they do not run yet.

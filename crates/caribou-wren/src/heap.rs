@@ -754,6 +754,11 @@ pub unsafe extern "C" fn track_external(_heap: *mut c_void, bytes: usize) {
     heap::track_external(bytes as u64);
 }
 
+/// The core hands back what it holds free, this VM's and the others'.
+pub unsafe extern "C" fn trim(_heap: *mut c_void) {
+    heap::trim();
+}
+
 // A krio stack is a root the core scans from where it is suspended, as
 // it scans its own tasks' stacks; krio's ids are the core's registry
 // keys, so nothing is renumbered.

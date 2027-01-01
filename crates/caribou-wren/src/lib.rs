@@ -207,6 +207,7 @@ fn table() -> RuntimeVTable {
         is_marked: Some(heap::is_marked),
         scan_range: Some(heap::scan_range),
         track_external: Some(heap::track_external),
+        trim: Some(heap::trim),
         watch: Some(heap::watch),
         should_collect: Some(heap::should_collect),
         collect_begin: Some(heap::collect_begin),

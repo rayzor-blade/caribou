@@ -103,14 +103,15 @@ fn a_haxe_program_reloads_under_the_world() {
     assert_eq!(call(&mut session, "answer", &[]), Some(52));
 
     // A rebuild that lays out live objects another way is refused, and the
-    // program stays: here a class loses a field.
+    // program stays: here a class loses a field. One that no class extends, `$`
+    // classes among them, so the change is its own.
     let mut reshaped = BytecodeDecoder::decode(&program).unwrap();
     let class = reshaped
         .types
         .iter_mut()
         .filter_map(|t| t.obj.as_mut())
-        .find(|obj| !obj.fields.is_empty())
-        .expect("a class with fields");
+        .find(|obj| obj.name == "String")
+        .expect("the String class");
     let field = class.fields.pop().unwrap().name;
     let lost = format!("{} lost {field}", class.name);
     rebuild(&program, &reshaped);
