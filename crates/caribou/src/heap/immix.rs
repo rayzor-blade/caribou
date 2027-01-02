@@ -2759,9 +2759,9 @@ pub struct ImmixAllocator {
     /// Address ranges scanned conservatively at every collection, as
     /// `(start, len)`: data sections of linked spokes, module variable arrays.
     root_ranges: Vec<(usize, usize)>,
-    /// Roots whose spans a reader gives at each collection: `(start, len,
-    /// reader)`.
-    span_roots: Vec<(usize, usize, SpanReader)>,
+    /// Roots a runtime names by their start alone, one at a start: `len`
+    /// bytes to scan, or what a reader gives at each collection.
+    keyed_roots: HashMap<usize, (usize, Option<SpanReader>)>,
     /// Handles plugins and adapters hold across calls; every live slot is a
     /// root.
     handles: HandleTable,
@@ -3345,7 +3345,7 @@ impl ImmixAllocator {
             fiber_stacks: Vec::new(),
             globals_range: None,
             root_ranges: Vec::new(),
-            span_roots: Vec::new(),
+            keyed_roots: HashMap::new(),
             handles: HandleTable::default(),
             finalizables: HashSet::new(),
         }
@@ -4403,8 +4403,19 @@ impl ImmixAllocator {
                 unsafe { (*v.marked).extend(marked) };
             }
         }
-        for i in 0..self.span_roots.len() {
-            let (start, len, reader) = self.span_roots[i];
+        let keyed: Vec<_> = self.keyed_roots.iter().map(|(&s, &r)| (s, r)).collect();
+        for (start, (len, reader)) in keyed {
+            let Some(reader) = reader else {
+                if start != 0 && len != 0 {
+                    let marked = self.conservative_scan_range(word_align_up(start), start + len);
+                    all_newly_marked.extend(marked);
+                }
+                if dbg {
+                    let label = format!("keyed range {start:#x}+{len}");
+                    self.attribute_roots(&label, &mut all_newly_marked, 256);
+                }
+                continue;
+            };
             let mut v = Visit {
                 gc: self,
                 marked: &mut all_newly_marked,
@@ -4422,7 +4433,7 @@ impl ImmixAllocator {
                 self.attribute_roots(&label, &mut all_newly_marked, 256);
             }
         }
-        self.attribute_roots("span roots", &mut all_newly_marked, 0);
+        self.attribute_roots("keyed roots", &mut all_newly_marked, 0);
 
         // Conservative scan of interpreter-provided ranges
         for mutator in mutators {
@@ -4997,6 +5008,11 @@ impl ImmixAllocator {
                     for &(start, len) in &self.root_ranges {
                         audit("root-range", word_align_up(start), start + len);
                     }
+                    for (&start, &(len, reader)) in &self.keyed_roots {
+                        if reader.is_none() && start != 0 {
+                            audit("keyed-range", word_align_up(start), start + len);
+                        }
+                    }
                     for slot in self.handles.slots.iter().filter(|s| s.refs != 0) {
                         if (lo..hi).contains(&slot.ptr) {
                             eprintln!(
@@ -5308,20 +5324,15 @@ impl ImmixAllocator {
         }
     }
 
-    /// A root whose spans `reader` gives at every collection until
-    /// unregistered.
-    pub fn register_root_spans(&mut self, start: *const u8, len: usize, reader: SpanReader) {
-        self.span_roots.push((start as usize, len, reader));
+    /// Make `start` a root until [`Self::unregister_root_at`], in place of
+    /// the one registered there: `len` bytes, or the spans `reader` gives.
+    pub fn register_root_at(&mut self, start: *const u8, len: usize, reader: Option<SpanReader>) {
+        self.keyed_roots.insert(start as usize, (len, reader));
     }
 
-    /// Remove the root registered at `start`, range or spans.
+    /// Remove the root [`Self::register_root_at`] registered at `start`.
     pub fn unregister_root_at(&mut self, start: *const u8) {
-        let start = start as usize;
-        if let Some(i) = self.root_ranges.iter().position(|r| r.0 == start) {
-            self.root_ranges.swap_remove(i);
-        } else if let Some(i) = self.span_roots.iter().position(|r| r.0 == start) {
-            self.span_roots.swap_remove(i);
-        }
+        self.keyed_roots.remove(&(start as usize));
     }
 
     /// Remove one registration of exactly `(start, len)`.
@@ -5575,20 +5586,23 @@ pub type SpanReader =
     unsafe extern "C" fn(start: *const u8, len: usize, visit: SpanVisit, cx: *mut c_void);
 
 /// Scan `len` bytes from `start` at every collection until [`remove_root`].
+/// A start holds one root: this replaces the one registered there, of either
+/// kind.
 ///
 /// # Safety
 /// The memory must stay readable while registered.
 pub unsafe fn add_root_range(start: *const u8, len: usize) {
-    gc_locked_init().register_root_range(start, len);
+    gc_locked_init().register_root_at(start, len, None);
 }
 
 /// Scan what `reader` gives for the root at `start` at every collection
-/// until [`remove_root`].
+/// until [`remove_root`]. It replaces the root registered there, of either
+/// kind.
 ///
 /// # Safety
 /// `reader` must behave as [`SpanReader`] says while registered.
 pub unsafe fn add_root_spans(start: *const u8, len: usize, reader: SpanReader) {
-    gc_locked_init().register_root_spans(start, len, reader);
+    gc_locked_init().register_root_at(start, len, Some(reader));
 }
 
 /// Forget the root registered at `start`, of either kind.

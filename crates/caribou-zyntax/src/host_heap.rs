@@ -137,8 +137,10 @@ pub fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+    use zyntax_compiler::host_heap::SpanVisit;
 
     /// Hold an object across a wait and say what is live after it. Its frame is
     /// below the one that entered, so the scan covers it.
@@ -188,5 +190,44 @@ mod tests {
         }
         wake.send(()).unwrap();
         assert_eq!(waiter.join().unwrap(), [true, true]);
+    }
+
+    /// Zyntax keeps one root for an address: registering it again replaces
+    /// it, whichever kind either is, and one removal ends it.
+    #[test]
+    fn an_address_holds_one_root() {
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn reader(_: *const u8, _: usize, _: SpanVisit, _: *mut c_void) {
+            READS.fetch_add(1, Ordering::Relaxed);
+        }
+        heap::init();
+        let reads = || {
+            let before = READS.load(Ordering::Relaxed);
+            heap::major();
+            READS.load(Ordering::Relaxed) - before
+        };
+        let cx = std::ptr::null_mut();
+        let memory = Box::new([0usize; 4]);
+        let start = memory.as_ptr().cast::<u8>();
+        unsafe {
+            // A range that grew in place, then a span root at its address.
+            add_root_range(cx, start, 8);
+            add_root_range(cx, start, 16);
+            remove_root_range(cx, start);
+            add_root_spans(cx, start, 8, reader);
+            assert_ne!(reads(), 0);
+            remove_root_range(cx, start);
+            assert_eq!(reads(), 0, "read after its removal");
+
+            add_root_spans(cx, start, 8, reader);
+            add_root_spans(cx, start, 8, reader);
+            remove_root_range(cx, start);
+            assert_eq!(reads(), 0, "registered twice, removed once");
+
+            add_root_spans(cx, start, 8, reader);
+            add_root_range(cx, start, 8);
+            assert_eq!(reads(), 0, "replaced by a range");
+            remove_root_range(cx, start);
+        }
     }
 }
